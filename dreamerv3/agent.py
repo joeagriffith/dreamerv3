@@ -44,9 +44,9 @@ class Agent(embodied.jax.Agent):
     self.dyn = {
         'rssm': rssm.RSSM,
     }[config.dyn.typ](act_space, **config.dyn[config.dyn.typ], name='dyn')
-    self.dec = {
+    self.pred = {
         'simple': rssm.Decoder,
-    }[config.dec.typ](dec_space, **config.dec[config.dec.typ], name='dec')
+    }[config.dec.typ](dec_space, **config.dec[config.dec.typ], name='pred')
 
     self.feat2tensor = lambda x: jnp.concatenate([
         nn.cast(x['deter']),
@@ -72,19 +72,16 @@ class Agent(embodied.jax.Agent):
     self.advnorm = embodied.jax.Normalize(**config.advnorm, name='advnorm')
 
     self.modules = [
-        self.dyn, self.enc, self.dec, self.rew, self.con, self.pol, self.val]
+        self.dyn, self.enc, self.pred, self.rew, self.con, self.pol, self.val]
     self.opt = embodied.jax.Optimizer(
         self.modules, self._make_opt(**config.opt), summary_depth=1,
         name='opt')
 
-    scales = self.config.loss_scales.copy()
-    rec = scales.pop('rec')
-    scales.update({k: rec for k in dec_space})
-    self.scales = scales
+    self.scales = self.config.loss_scales.copy()
 
   @property
   def policy_keys(self):
-    return '^(enc|dyn|dec|pol)/'
+    return '^(enc|dyn|pred|pol)/'
 
   @property
   def ext_space(self):
@@ -95,7 +92,7 @@ class Agent(embodied.jax.Agent):
       spaces.update(elements.tree.flatdict(dict(
           enc=self.enc.entry_space,
           dyn=self.dyn.entry_space,
-          dec=self.dec.entry_space)))
+          pred=self.pred.entry_space)))
     return spaces
 
   def init_policy(self, batch_size):
@@ -103,7 +100,7 @@ class Agent(embodied.jax.Agent):
     return (
         self.enc.initial(batch_size),
         self.dyn.initial(batch_size),
-        self.dec.initial(batch_size),
+        self.pred.initial(batch_size),
         jax.tree.map(zeros, self.act_space))
 
   def init_train(self, batch_size):
@@ -113,25 +110,25 @@ class Agent(embodied.jax.Agent):
     return self.init_policy(batch_size)
 
   def policy(self, carry, obs, mode='train'):
-    (enc_carry, dyn_carry, dec_carry, prevact) = carry
+    (enc_carry, dyn_carry, pred_carry, prevact) = carry
     kw = dict(training=False, single=True)
     reset = obs['is_first']
     enc_carry, enc_entry, tokens = self.enc(enc_carry, obs, reset, **kw)
     dyn_carry, dyn_entry, feat = self.dyn.observe(
         dyn_carry, tokens, prevact, reset, **kw)
-    dec_entry = {}
-    if dec_carry:
-      dec_carry, dec_entry, recons = self.dec(dec_carry, feat, reset, **kw)
+    pred_entry = {}
+    if pred_carry:
+      pred_carry, pred_entry, recons = self.pred(pred_carry, feat, reset, **kw)
     policy = self.pol(self.feat2tensor(feat), bdims=1)
     act = sample(policy)
     out = {}
     out['finite'] = elements.tree.flatdict(jax.tree.map(
         lambda x: jnp.isfinite(x).all(range(1, x.ndim)),
         dict(obs=obs, carry=carry, tokens=tokens, feat=feat, act=act)))
-    carry = (enc_carry, dyn_carry, dec_carry, act)
+    carry = (enc_carry, dyn_carry, pred_carry, act)
     if self.config.replay_context:
       out.update(elements.tree.flatdict(dict(
-          enc=enc_entry, dyn=dyn_entry, dec=dec_entry)))
+          enc=enc_entry, dyn=dyn_entry, pred=pred_entry)))
     return carry, act, out
 
   def train(self, carry, data):
@@ -143,18 +140,16 @@ class Agent(embodied.jax.Agent):
     outs = {}
     if self.config.replay_context:
       updates = elements.tree.flatdict(dict(
-          stepid=stepid, enc=entries[0], dyn=entries[1], dec=entries[2]))
+          stepid=stepid, enc=entries[0], dyn=entries[1], pred=entries[2]))
       B, T = obs['is_first'].shape
       assert all(x.shape[:2] == (B, T) for x in updates.values()), (
           (B, T), {k: v.shape for k, v in updates.items()})
       outs['replay'] = updates
-    # if self.config.replay.fracs.priority > 0:
-    #   outs['replay']['priority'] = losses['model']
     carry = (*carry, {k: data[k][:, -1] for k in self.act_space})
     return carry, outs, metrics
 
   def loss(self, carry, obs, prevact, training):
-    enc_carry, dyn_carry, dec_carry = carry
+    enc_carry, dyn_carry, pred_carry = carry
     reset = obs['is_first']
     B, T = reset.shape
     losses = {}
@@ -167,19 +162,108 @@ class Agent(embodied.jax.Agent):
         dyn_carry, tokens, prevact, reset, training)
     losses.update(los)
     metrics.update(mets)
-    dec_carry, dec_entries, recons = self.dec(
-        dec_carry, repfeat, reset, training)
+
+    # Future observation prediction (replaces decoder reconstruction)
+    horizons = self.config.future_pred.horizons
+    weights = self.config.future_pred.weights
+    max_k = max(horizons)
+    T_prime = T - max_k  # valid timesteps for prediction
+
+    # Build continue mask from obs
+    con_flags = f32(~obs['is_terminal'])  # (B, T)
+
+    # Prepare starts for rollout: timesteps 0..T_prime-1
+    # repfeat has {deter, stoch, logit} with shape (B, T, ...)
+    # Strip logit for imagine carry (imagine only uses deter, stoch)
+    starts = {k: repfeat[k][:, :T_prime] for k in ('deter', 'stoch')}
+    # Reshape (B, T') -> (B*T', ...) for vectorized rollout
+    starts = jax.tree.map(
+        lambda x: x.reshape((B * T_prime, *x.shape[2:])), starts)
+
+    # Prepare actions for rollout: for each start at t, need actions t..t+max_k-1
+    # Shape: (B, T_prime, max_k, ...) then reshape to (B*T_prime, max_k, ...)
+    act_indices = jnp.arange(T_prime)[None, :, None] + jnp.arange(max_k)[None, None, :]  # (1, T', max_k)
+    rolled_acts = {}
+    for k in self.act_space:
+      a = prevact[k]  # (B, T, ...)
+      # We need actions a_t, a_{t+1}, ..., a_{t+k-1} to roll from state at t to t+k
+      # These correspond to prevact[t+1], prevact[t+2], ..., prevact[t+k]
+      idx = act_indices + 1  # shift by 1: prevact[t+1] = action taken at obs t
+      idx = jnp.clip(idx, 0, T - 1)
+      extra_dims = a.shape[2:]
+      rolled = a[:, idx[0]]  # (B, T', max_k, *extra_dims)
+      rolled_acts[k] = rolled.reshape((B * T_prime, max_k, *extra_dims))
+
+    # Freeze dynamics parameters, roll forward max_k steps
+    ctx = nj.context()
+    dyn_prefix = self.dyn.path + '/'
+    dyn_keys = [k for k in list(ctx.keys()) if k.startswith(dyn_prefix)]
+    saved = {k: ctx[k] for k in dyn_keys}
+    for k in dyn_keys:
+      ctx[k] = jax.lax.stop_gradient(ctx[k])
+
+    # Roll forward max_k steps with frozen dynamics
+    _, rolled_feat, _ = self.dyn.imagine(
+        starts, rolled_acts, max_k, training)
+    # rolled_feat: {deter, stoch, logit} with shape (B*T', max_k, ...)
+
+    # Restore dynamics parameters
+    ctx.update(saved)
+
+    # Compute prediction losses at each horizon
+    total_pred_loss = jnp.zeros((B, T_prime))
+    for horizon, weight in zip(horizons, weights):
+      # Extract state at horizon step (0-indexed, so horizon k means index k-1)
+      h_k = {key: rolled_feat[key][:, horizon - 1] for key in ('deter', 'stoch')}
+      # h_k: {deter, stoch} each (B*T', ...)
+
+      # Get target observations at t+k
+      target_indices = jnp.arange(T_prime) + horizon  # (T_prime,)
+      targets = {key: obs[key][:, target_indices] for key in obs
+                 if key not in ('is_first', 'is_last', 'is_terminal', 'reward')}
+      # targets: each (B, T_prime, ...)
+
+      # Compute continue mask: product of con_flags from t+1 to t+k
+      # This masks out predictions that cross episode boundaries
+      con_mask = jnp.ones((B, T_prime))
+      for step in range(horizon):
+        step_indices = jnp.arange(T_prime) + step + 1
+        con_mask = con_mask * con_flags[:, step_indices]
+      # con_mask: (B, T_prime)
+
+      # Run prediction head
+      # Reshape h_k to have batch dims matching decoder expectations
+      fake_reset = jnp.zeros((B * T_prime,), dtype=bool)
+      pred_carry_k = self.pred.initial(B * T_prime)
+      _, _, recons = self.pred(pred_carry_k, h_k, fake_reset, training, single=True)
+
+      # Compute loss for each observation key
+      horizon_loss = jnp.zeros((B * T_prime,))
+      for key, recon in recons.items():
+        space = self.obs_space[key]
+        value = targets[key].reshape((B * T_prime, *targets[key].shape[2:]))
+        target_val = f32(value) / 255 if isimage(space) else value
+        horizon_loss = horizon_loss + recon.loss(sg(target_val))
+
+      # Reshape back and apply mask
+      horizon_loss = horizon_loss.reshape((B, T_prime))
+      horizon_loss = horizon_loss * con_mask
+      total_pred_loss = total_pred_loss + weight * horizon_loss
+
+    # Pad to (B, T) and scale to account for fewer valid timesteps
+    pred_loss_padded = jnp.concatenate(
+        [total_pred_loss, jnp.zeros((B, max_k))], axis=1)
+    # Scale so the mean over T equals the mean over T_prime
+    pred_loss_padded = pred_loss_padded * (T / T_prime)
+    losses['future_pred'] = pred_loss_padded
+
+    # Standard losses (reward, continue)
     inp = sg(self.feat2tensor(repfeat), skip=self.config.reward_grad)
     losses['rew'] = self.rew(inp, 2).loss(obs['reward'])
     con = f32(~obs['is_terminal'])
     if self.config.contdisc:
       con *= 1 - 1 / self.config.horizon
     losses['con'] = self.con(self.feat2tensor(repfeat), 2).loss(con)
-    for key, recon in recons.items():
-      space, value = self.obs_space[key], obs[key]
-      assert value.dtype == space.dtype, (key, space, value.dtype)
-      target = f32(value) / 255 if isimage(space) else value
-      losses[key] = recon.loss(sg(target))
 
     B, T = reset.shape
     shapes = {k: v.shape for k, v in losses.items()}
@@ -188,9 +272,9 @@ class Agent(embodied.jax.Agent):
     # Imagination
     K = min(self.config.imag_last or T, T)
     H = self.config.imag_length
-    starts = self.dyn.starts(dyn_entries, dyn_carry, K)
+    img_starts = self.dyn.starts(dyn_entries, dyn_carry, K)
     policyfn = lambda feat: sample(self.pol(self.feat2tensor(feat), 1))
-    _, imgfeat, imgprevact = self.dyn.imagine(starts, policyfn, H, training)
+    _, imgfeat, imgprevact = self.dyn.imagine(img_starts, policyfn, H, training)
     first = jax.tree.map(
         lambda x: x[:, -K:].reshape((B * K, 1, *x.shape[2:])), repfeat)
     imgfeat = concat([sg(first, skip=self.config.ac_grads), sg(imgfeat)], 1)
@@ -239,8 +323,8 @@ class Agent(embodied.jax.Agent):
     metrics.update({f'loss/{k}': v.mean() for k, v in losses.items()})
     loss = sum([v.mean() * self.scales[k] for k, v in losses.items()])
 
-    carry = (enc_carry, dyn_carry, dec_carry)
-    entries = (enc_entries, dyn_entries, dec_entries)
+    carry = (enc_carry, dyn_carry, pred_carry)
+    entries = (enc_entries, dyn_entries, {})
     outs = {'tokens': tokens, 'repfeat': repfeat, 'losses': losses}
     return loss, (carry, entries, outs, metrics)
 
@@ -249,15 +333,14 @@ class Agent(embodied.jax.Agent):
       return carry, {}
 
     carry, obs, prevact, _ = self._apply_replay_context(carry, data)
-    (enc_carry, dyn_carry, dec_carry) = carry
+    (enc_carry, dyn_carry, pred_carry) = carry
     B, T = obs['is_first'].shape
-    RB = min(6, B)
     metrics = {}
 
     # Train metrics
     _, (new_carry, entries, outs, mets) = self.loss(
         carry, obs, prevact, training=False)
-    mets.update(mets)
+    metrics.update(mets)
 
     # Grad norms
     if self.config.report_gradnorms:
@@ -270,48 +353,12 @@ class Agent(embodied.jax.Agent):
         except KeyError:
           print(f'Skipping gradnorm summary for missing loss: {key}')
 
-    # Open loop
-    firsthalf = lambda xs: jax.tree.map(lambda x: x[:RB, :T // 2], xs)
-    secondhalf = lambda xs: jax.tree.map(lambda x: x[:RB, T // 2:], xs)
-    dyn_carry = jax.tree.map(lambda x: x[:RB], dyn_carry)
-    dec_carry = jax.tree.map(lambda x: x[:RB], dec_carry)
-    dyn_carry, _, obsfeat = self.dyn.observe(
-        dyn_carry, firsthalf(outs['tokens']), firsthalf(prevact),
-        firsthalf(obs['is_first']), training=False)
-    _, imgfeat, _ = self.dyn.imagine(
-        dyn_carry, secondhalf(prevact), length=T - T // 2, training=False)
-    dec_carry, _, obsrecons = self.dec(
-        dec_carry, obsfeat, firsthalf(obs['is_first']), training=False)
-    dec_carry, _, imgrecons = self.dec(
-        dec_carry, imgfeat, jnp.zeros_like(secondhalf(obs['is_first'])),
-        training=False)
-
-    # Video preds
-    for key in self.dec.imgkeys:
-      assert obs[key].dtype == jnp.uint8
-      true = obs[key][:RB]
-      pred = jnp.concatenate([obsrecons[key].pred(), imgrecons[key].pred()], 1)
-      pred = jnp.clip(pred * 255, 0, 255).astype(jnp.uint8)
-      error = ((i32(pred) - i32(true) + 255) / 2).astype(np.uint8)
-      video = jnp.concatenate([true, pred, error], 2)
-
-      video = jnp.pad(video, [[0, 0], [0, 0], [2, 2], [2, 2], [0, 0]])
-      mask = jnp.zeros(video.shape, bool).at[:, :, 2:-2, 2:-2, :].set(True)
-      border = jnp.full((T, 3), jnp.array([0, 255, 0]), jnp.uint8)
-      border = border.at[T // 2:].set(jnp.array([255, 0, 0], jnp.uint8))
-      video = jnp.where(mask, video, border[None, :, None, None, :])
-      video = jnp.concatenate([video, 0 * video[:, :10]], 1)
-
-      B, T, H, W, C = video.shape
-      grid = video.transpose((1, 2, 0, 3, 4)).reshape((T, H, B * W, C))
-      metrics[f'openloop/{key}'] = grid
-
     carry = (*new_carry, {k: data[k][:, -1] for k in self.act_space})
     return carry, metrics
 
   def _apply_replay_context(self, carry, data):
-    (enc_carry, dyn_carry, dec_carry, prevact) = carry
-    carry = (enc_carry, dyn_carry, dec_carry)
+    (enc_carry, dyn_carry, pred_carry, prevact) = carry
+    carry = (enc_carry, dyn_carry, pred_carry)
     stepid = data['stepid']
     obs = {k: data[k] for k in self.obs_space}
     prepend = lambda x, y: jnp.concatenate([x[:, None], y[:, :-1]], 1)
@@ -321,13 +368,13 @@ class Agent(embodied.jax.Agent):
 
     K = self.config.replay_context
     nested = elements.tree.nestdict(data)
-    entries = [nested.get(k, {}) for k in ('enc', 'dyn', 'dec')]
+    entries = [nested.get(k, {}) for k in ('enc', 'dyn', 'pred')]
     lhs = lambda xs: jax.tree.map(lambda x: x[:, :K], xs)
     rhs = lambda xs: jax.tree.map(lambda x: x[:, K:], xs)
     rep_carry = (
         self.enc.truncate(lhs(entries[0]), enc_carry),
         self.dyn.truncate(lhs(entries[1]), dyn_carry),
-        self.dec.truncate(lhs(entries[2]), dec_carry))
+        self.pred.truncate(lhs(entries[2]), pred_carry))
     rep_obs = {k: rhs(data[k]) for k in self.obs_space}
     rep_prevact = {k: data[k][:, K - 1: -1] for k in self.act_space}
     rep_stepid = rhs(stepid)
