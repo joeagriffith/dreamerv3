@@ -34,10 +34,18 @@ pytest embodied/tests/test_train.py -k test_run_loop  # single test
 
 ### Remote execution (Ray cluster)
 ```sh
-source .venv/bin/activate  # local venv has ray[default]==2.53.0
+source .venv/bin/activate  # local venv has ray[default]==2.54.0
+
+# On-prem cluster (default)
 python scripts/submit_crafter.py --follow
 python scripts/submit_crafter.py --debug --follow
+
+# EC2 autoscaling clusters (g7e instances, RTX Pro Server 6000)
+python scripts/submit_crafter.py --cluster us-east-1 --follow
+python scripts/submit_crafter.py --cluster us-east-2 --follow
 ```
+- `--cluster` flag: `onprem` (default), `us-east-1`, `us-east-2`
+- EC2 clusters autoscale g7e instances on demand (RTX Pro Server 6000, Blackwell)
 - `working_dir` in submit script must be `"."` (repo root). Using `".."` uploads the entire parent directory.
 - `runtime_env.pip` creates an isolated venv on the worker — include all deps there.
 - Check/stop jobs via Python `JobSubmissionClient`, NOT `ray` CLI (CLI doesn't work with HTTP address).
