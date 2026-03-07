@@ -38,7 +38,7 @@ class RSSM(nj.Module):
 
   @property
   def entry_space(self):
-    dtype = np.dtype(nn.COMPUTE_DTYPE)
+    dtype = np.float16 if nn.COMPUTE_DTYPE == jnp.float16 else np.float32
     return dict(
         deter=elements.Space(dtype, self.deter),
         stoch=elements.Space(dtype, (self.stoch, self.classes)))
