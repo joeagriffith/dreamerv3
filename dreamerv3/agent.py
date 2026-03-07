@@ -56,6 +56,7 @@ class Agent(embodied.jax.Agent):
     binary = elements.Space(bool, (), 0, 2)
     self.rew = embodied.jax.MLPHead(scalar, **config.rewhead, name='rew')
     self.con = embodied.jax.MLPHead(binary, **config.conhead, name='con')
+    self.surprise = embodied.jax.MLPHead(scalar, **config.surprisehead, name='surprise')
 
     d1, d2 = config.policy_dist_disc, config.policy_dist_cont
     outs = {k: d1 if v.discrete else d2 for k, v in act_space.items()}
@@ -72,7 +73,7 @@ class Agent(embodied.jax.Agent):
     self.advnorm = embodied.jax.Normalize(**config.advnorm, name='advnorm')
 
     self.modules = [
-        self.dyn, self.enc, self.dec, self.rew, self.con, self.pol, self.val]
+        self.dyn, self.enc, self.dec, self.rew, self.con, self.surprise, self.pol, self.val]
     self.opt = embodied.jax.Optimizer(
         self.modules, self._make_opt(**config.opt), summary_depth=1,
         name='opt')
@@ -181,6 +182,14 @@ class Agent(embodied.jax.Agent):
       target = f32(value) / 255 if isimage(space) else value
       losses[key] = recon.loss(sg(target))
 
+    # Surprise head: predict raw KL[posterior || prior]
+    prior_logit = self.dyn._prior(repfeat['deter'])
+    raw_kl = self.dyn._dist(repfeat['logit']).kl(self.dyn._dist(prior_logit))
+    surprise_inp = sg(self.feat2tensor(repfeat))
+    losses['surprise'] = self.surprise(surprise_inp, 2).loss(sg(raw_kl))
+    metrics['raw_kl_mean'] = raw_kl.mean()
+    metrics['raw_kl_std'] = raw_kl.std()
+
     B, T = reset.shape
     shapes = {k: v.shape for k, v in losses.items()}
     assert all(x == (B, T) for x in shapes.values()), ((B, T), shapes)
@@ -200,9 +209,19 @@ class Agent(embodied.jax.Agent):
     assert all(x.shape[:2] == (B * K, H + 1) for x in jax.tree.leaves(imgfeat))
     assert all(x.shape[:2] == (B * K, H + 1) for x in jax.tree.leaves(imgact))
     inp = self.feat2tensor(imgfeat)
+    rew_pred = self.rew(inp, 2).pred()
+    if self.config.exploration.use_kl_reward:
+      surprise_pred = self.surprise(inp, 2).pred()
+      imag_rew = rew_pred + self.config.exploration.beta * surprise_pred
+      metrics['kl_intrinsic_reward_mean'] = surprise_pred.mean()
+      metrics['kl_intrinsic_reward_std'] = surprise_pred.std()
+      metrics['total_imagined_reward_mean'] = imag_rew.mean()
+      metrics['extrinsic_reward_mean'] = rew_pred.mean()
+    else:
+      imag_rew = rew_pred
     los, imgloss_out, mets = imag_loss(
         imgact,
-        self.rew(inp, 2).pred(),
+        imag_rew,
         self.con(inp, 2).prob(1),
         self.pol(inp, 2),
         self.val(inp, 2),
