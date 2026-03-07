@@ -38,10 +38,9 @@ class RSSM(nj.Module):
 
   @property
   def entry_space(self):
-    dtype = np.dtype(nn.COMPUTE_DTYPE)
     return dict(
-        deter=elements.Space(dtype, self.deter),
-        stoch=elements.Space(dtype, (self.stoch, self.classes)))
+        deter=elements.Space(np.float32, self.deter),
+        stoch=elements.Space(np.float32, (self.stoch, self.classes)))
 
   def initial(self, bsize):
     carry = nn.cast(dict(
