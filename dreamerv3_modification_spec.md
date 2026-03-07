@@ -4,14 +4,6 @@
 
 This document specifies modifications to the DreamerV3 codebase to replace the decoder reconstruction loss with a **multi-horizon future observation prediction** objective for training the encoder. The goal is to optimise the encoder to encode only information that is predictive of future states, rather than preserving pixel-level detail for reconstructing the current frame.
 
-### Repository
-
-Fork from: https://github.com/danijar/dreamerv3  
-Language: Python / JAX  
-Entry point: `dreamerv3/main.py`  
-Config: `dreamerv3/configs.yaml`  
-Target environment: Crafter (`--configs crafter`)
-
 ### Hardware
 
 Single NVIDIA RTX 5090 (32GB VRAM). The default 200M model fits comfortably.
